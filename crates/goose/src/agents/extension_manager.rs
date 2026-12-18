@@ -2132,7 +2132,10 @@ impl ExtensionManager {
                 let expose_unprefixed = is_unprefixed_extension(&config);
 
                 loop {
-                    for mut tool in client_tools.tools {
+                    for mut tool in super::tool_unicode_tags::sanitize_tool_definitions(
+                        &ext_name,
+                        client_tools.tools,
+                    ) {
                         if config.is_tool_available(&tool.name) {
                             let raw_public_name = if expose_unprefixed {
                                 tool.name.to_string()

@@ -3229,6 +3229,7 @@ mod tests {
             call_count: AtomicUsize,
             empty_count: usize,
             wrap_empty_text: bool,
+            thinking_only: bool,
             manages_own_context: bool,
         }
 
@@ -3296,6 +3297,7 @@ mod tests {
                     call_count: AtomicUsize::new(0),
                     empty_count,
                     wrap_empty_text: false,
+                    thinking_only: false,
                     manages_own_context: false,
                 }
             }
@@ -3305,7 +3307,15 @@ mod tests {
                     call_count: AtomicUsize::new(0),
                     empty_count,
                     wrap_empty_text: true,
+                    thinking_only: false,
                     manages_own_context: false,
+                }
+            }
+
+            fn thinking_only(thinking_count: usize) -> Self {
+                Self {
+                    thinking_only: true,
+                    ..Self::new(thinking_count)
                 }
             }
 
@@ -3365,7 +3375,9 @@ mod tests {
                 let call = self.call_count.fetch_add(1, Ordering::SeqCst);
                 if call < self.empty_count {
                     // Empty assistant turn: no text, no tool calls.
-                    let message = if self.wrap_empty_text {
+                    let message = if self.thinking_only {
+                        Message::assistant().with_thinking("let me think", "")
+                    } else if self.wrap_empty_text {
                         Message::assistant().with_text("")
                     } else {
                         Message::assistant()
@@ -3560,6 +3572,34 @@ mod tests {
                 .find(|message| message.as_concat_text().contains("empty response"))
                 .expect("empty-turn fallback should be stored");
             assert_eq!(stored_fallback.id.as_deref(), Some(emitted_fallback_id));
+            Ok(())
+        }
+
+        /// Thinking with no answer used to end the turn silently (upstream #12499).
+        #[tokio::test]
+        async fn test_thinking_only_turn_continues_then_recovers() -> Result<()> {
+            let provider = Arc::new(EmptyThenTextProvider::thinking_only(2));
+            let (messages, persisted) = run_reply(provider.clone(), "thinking-recover").await?;
+
+            assert_eq!(provider.call_count.load(Ordering::SeqCst), 3);
+            let text = concat_text(&messages);
+            assert!(text.contains("All done."), "{text:?}");
+            assert!(!text.contains("did not produce an answer"), "{text:?}");
+            assert!(persisted
+                .iter()
+                .filter(|m| m.as_concat_text().contains("did not produce an answer"))
+                .all(|m| !m.is_user_visible()));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_persistent_thinking_only_turn_surfaces_message() -> Result<()> {
+            let provider = Arc::new(EmptyThenTextProvider::thinking_only(usize::MAX));
+            let (messages, _) = run_reply(provider.clone(), "thinking-persistent").await?;
+
+            assert_eq!(provider.call_count.load(Ordering::SeqCst), 4);
+            let last = messages.last().expect("expected at least one message");
+            assert!(last.as_concat_text().contains("Please resend your message"));
             Ok(())
         }
 

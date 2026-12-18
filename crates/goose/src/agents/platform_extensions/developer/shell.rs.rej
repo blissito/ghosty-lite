@@ -1,0 +1,221 @@
+@@ -1,15 +1,18 @@
++use std::collections::VecDeque;
+ #[cfg(windows)]
+ use std::path::Path;
+ use std::path::PathBuf;
+ use std::process::Stdio;
+ use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
++use futures::Stream;
+ use rmcp::model::{Annotations, CallToolResult, ContentBlock, TextContent};
+ use schemars::JsonSchema;
+ use serde::{Deserialize, Serialize};
+-use tokio::io::{AsyncBufReadExt, BufReader};
+-use tokio_stream::{wrappers::SplitStream, StreamExt};
++use tokio::io::{AsyncRead, AsyncReadExt};
++use tokio_stream::StreamExt;
+ use tokio_util::sync::CancellationToken;
+ use tokio_util::task::AbortOnDropHandle;
+ 
+@@ -280,62 +301,40 @@
+             Err(error) => return Self::error_result(&error, None),
+         };
+ 
+-        // Derive stdout, stderr, and interleaved display from the single tagged-line buffer
+-        let (raw_stdout, raw_stderr, interleaved) = split_lines(&execution.lines);
++        let capture_dropped_bytes = execution.capture_dropped_bytes();
++        let (raw_stdout, raw_stderr, interleaved) = split_records(
++            &execution.records,
++            execution.head_record_count,
++            execution.dropped_stdout_bytes,
++            execution.dropped_stderr_bytes,
++        );
+ 
+-        let output_dir = self.output_dir.path();
+-        let slot = self.call_index.fetch_add(1, Ordering::Relaxed) % OUTPUT_SLOTS;
+-        let stdout_result = if raw_stdout.is_empty() {
+-            TruncateResult {
+-                text: String::new(),
+-                truncation: None,
+-            }
+-        } else {
+-            match truncate_output(&raw_stdout, &format!("stdout-{slot}"), output_dir) {
+-                Ok(r) => r,
+-                Err(error) => return Self::error_result(&error, None),
+-            }
+-        };
+-        let stderr_result = if raw_stderr.is_empty() {
+-            TruncateResult {
+-                text: String::new(),
+-                truncation: None,
+-            }
+-        } else {
+-            match truncate_output(&raw_stderr, &format!("stderr-{slot}"), output_dir) {
+-                Ok(r) => r,
+-                Err(error) => return Self::error_result(&error, None),
+-            }
+-        };
++        let (stdout, _) = preview_output(&raw_stdout);
++        let (stderr, _) = preview_output(&raw_stderr);
+ 
+         let shell_output = ShellOutput {
+-            stdout: stdout_result.text,
+-            stderr: stderr_result.text,
++            stdout,
++            stderr,
+             exit_code: execution.exit_code,
+             timed_out: execution.timed_out,
+             output_truncated: execution.output_truncated,
+             output_collection_error: execution.output_collection_error.clone(),
++            capture_dropped_bytes,
+         };
+         let structured_content = serde_json::to_value(&shell_output).ok();
+-        let render_result = match render_output(&interleaved, &format!("output-{slot}"), output_dir)
+-        {
++        // Saving a single copy keeps this call's disk usage within the capture budget.
++        let slot = self.call_index.fetch_add(1, Ordering::Relaxed) % OUTPUT_SLOTS;
++        let render_result = match render_output(
++            &interleaved,
++            &format!("output-{slot}"),
++            self.output_dir.path(),
++            capture_dropped_bytes > 0,
++        ) {
+             Ok(r) => r,
+             Err(error) => return Self::error_result(&error, None),
+         };
+         let mut rendered = render_result.text;
+ 
+-        // Collect truncation notices from stdout, stderr, and interleaved output.
+-        // These are delivered as a separate Content block so the model sees them as
+-        // instructions rather than part of the command's data output.
+-        let truncation_notices: Vec<String> = [
+-            &stdout_result.truncation,
+-            &stderr_result.truncation,
+-            &render_result.truncation,
+-        ]
+-        .iter()
+-        .filter_map(|t| t.as_ref().map(truncation_notice))
+-        .collect();
+-
+         let is_error = if execution.timed_out {
+             rendered.push_str(&format!(
+                 "\n\nCommand timed out after {} seconds",
+@@ -554,15 +555,97 @@
+     }
+ }
+ 
++/// A piece of captured output. A line longer than the segment limit is split
++/// into several records; every record except the last one of such a line has
++/// `ends_line == false`, so the pieces can be rejoined without inserting newlines.
++struct CaptureRecord {
++    is_stderr: bool,
++    text: String,
++    ends_line: bool,
++    raw_bytes: u32,
++}
++
++impl CaptureRecord {
++    fn budget_cost(&self) -> usize {
++        self.text.len() + usize::from(self.ends_line) + RECORD_OVERHEAD_BYTES
++    }
++}
++
+ struct ExecutionOutput {
+-    /// Lines in arrival order, tagged by source: (is_stderr, text)
+-    lines: Vec<(bool, String)>,
++    records: Vec<CaptureRecord>,
++    head_record_count: usize,
++    dropped_stdout_bytes: usize,
++    dropped_stderr_bytes: usize,
+     exit_code: Option<i32>,
+     timed_out: bool,
+     output_truncated: bool,
+     output_collection_error: Option<String>,
+ }
+ 
++impl ExecutionOutput {
++    fn capture_dropped_bytes(&self) -> usize {
++        self.dropped_stdout_bytes + self.dropped_stderr_bytes
++    }
++}
++
++#[derive(Default)]
++struct CaptureBuffer {
++    limit: usize,
++    head: Vec<CaptureRecord>,
++    tail: VecDeque<CaptureRecord>,
++    head_cost: usize,
++    tail_cost: usize,
++    dropped_stdout_bytes: usize,
++    dropped_stderr_bytes: usize,
++}
++
++impl CaptureBuffer {
++    fn new(capture_limit: usize) -> Self {
++        Self {
++            limit: capture_limit,
++            ..Self::default()
++        }
++    }
++
++    fn push(&mut self, record: CaptureRecord) {
++        let cost = record.budget_cost();
++        if self.tail.is_empty() && self.head_cost + cost <= self.limit / 2 {
++            self.head_cost += cost;
++            self.head.push(record);
++            return;
++        }
++        while self.head_cost + self.tail_cost + cost > self.limit {
++            let Some(evicted) = self.tail.pop_front() else {
++                break;
++            };
++            self.tail_cost -= evicted.budget_cost();
++            let dropped = if evicted.is_stderr {
++                &mut self.dropped_stderr_bytes
++            } else {
++                &mut self.dropped_stdout_bytes
++            };
++            *dropped += evicted.raw_bytes as usize;
++        }
++        self.tail_cost += cost;
++        self.tail.push_back(record);
++    }
++}
++
++fn capture_limit_bytes() -> usize {
++    std::env::var("GOOSE_SHELL_CAPTURE_LIMIT_BYTES")
++        .ok()
++        .and_then(|s| s.parse::<usize>().ok())
++        .unwrap_or(DEFAULT_CAPTURE_LIMIT_BYTES)
++        .max(MIN_CAPTURE_LIMIT_BYTES)
++}
++
++/// Each invalid byte decodes to a 3-byte replacement character, so a segment must
++/// be a third of the budget it is allowed to occupy once decoded.
++fn max_segment_bytes(capture_limit: usize) -> usize {
++    ((capture_limit / 2).saturating_sub(RECORD_OVERHEAD_BYTES + 1) / REPLACEMENT_CHAR_LEN_UTF8)
++        .clamp(1, MAX_SEGMENT_BYTES)
++}
++
+ fn resolve_shell_timeout(timeout_secs: Option<u64>) -> u64 {
+     timeout_secs.unwrap_or_else(|| {
+         crate::config::Config::global()
+@@ -579,11 +662,15 @@
+     notification_emitter: Option<ToolCallNotificationEmitter>,
+     cancellation_token: CancellationToken,
+ ) -> Result<ExecutionOutput, String> {
++    let capture_limit = capture_limit_bytes();
+     let deadline = Some(resolve_shell_timeout(timeout_secs))
+         .filter(|secs| *secs > 0)
+         .map(|secs| tokio::time::Instant::now() + Duration::from_secs(secs));
+     let not_started = |timed_out| ExecutionOutput {
+-        lines: Vec::new(),
++        records: Vec::new(),
++        head_record_count: 0,
++        dropped_stdout_bytes: 0,
++        dropped_stderr_bytes: 0,
+         exit_code: None,
+         timed_out,
+         output_truncated: false,

@@ -23,6 +23,7 @@ mod tool_confirmation_coordinator;
 mod tool_confirmation_router;
 pub mod tool_execution;
 mod tool_schema_normalize;
+mod tool_unicode_tags;
 pub mod types;
 pub mod validate_extensions;
 

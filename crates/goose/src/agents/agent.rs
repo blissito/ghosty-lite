@@ -88,6 +88,10 @@ const COMPACTION_PROGRESS_TEXT: &str = "goose is compacting the conversation..."
 const MAX_EMPTY_TURN_RETRIES: u32 = 3;
 const EMPTY_TURN_MESSAGE: &str =
     "The model returned an empty response. Please resend your message to continue.";
+const THINKING_ONLY_CONTINUATION_MESSAGE: &str =
+    "You did some thinking but did not produce an answer. Please continue.";
+const THINKING_ONLY_TURN_MESSAGE: &str =
+    "The model finished thinking but did not produce an answer. Please resend your message to continue.";
 
 fn provider_creation_error(error: anyhow::Error, context: impl fmt::Display) -> anyhow::Error {
     let message = format!("{context}: {error}");
@@ -2724,6 +2728,7 @@ impl Agent {
                 let mut exit_chat = false;
                 let mut provider_errored = false;
                 let mut provider_produced_content = false;
+                let mut provider_produced_answer = false;
                 let mut provider_reached_output_token_limit = false;
                 let mut pending_final_output: Option<String> = None;
                 let mut pending_turn_usage: Option<ProviderUsage> = None;
@@ -2782,6 +2787,18 @@ impl Agent {
                                     continue;
                                 }
 
+                                provider_produced_answer |= response.content.iter().any(|content| {
+                                    match content {
+                                        MessageContent::Thinking(_)
+                                        | MessageContent::RedactedThinking(_) => false,
+                                        MessageContent::Text(text) => !text.text.trim().is_empty(),
+                                        MessageContent::Image(image) => !image.data.is_empty(),
+                                        MessageContent::SystemNotification(notification) => {
+                                            !notification.msg.is_empty()
+                                        }
+                                        _ => true,
+                                    }
+                                });
                                 provider_produced_content |= response.content.iter().any(|content| {
                                     match content {
                                         MessageContent::Text(text) => !text.text.is_empty(),
@@ -3305,9 +3322,20 @@ impl Agent {
                     && !provider_produced_content
                     && last_assistant_text.is_empty();
 
+                // El modelo pensó y no contestó (upstream #12499): hay contenido, así que no
+                // es un turno vacío, pero la persona se quedaría sin respuesta.
+                let thinking_only_response = no_tools_called
+                    && !exit_chat
+                    && !provider_errored
+                    && !did_recovery_compact_this_iteration
+                    && !provider_reached_output_token_limit
+                    && provider_produced_content
+                    && !provider_produced_answer
+                    && last_assistant_text.trim().is_empty();
+
                 if empty_response {
                     messages_to_add = Conversation::default();
-                } else {
+                } else if !thinking_only_response {
                     empty_turn_retries = 0;
                 }
 
@@ -3407,6 +3435,33 @@ impl Agent {
                                         let message = push_message_with_id(
                                             &mut messages_to_add,
                                             Message::assistant().with_text(EMPTY_TURN_MESSAGE),
+                                        );
+                                        yield AgentEvent::Message(message);
+                                        exit_chat = true;
+                                    }
+                                }
+                                Ok(RetryResult::Skipped) if thinking_only_response => {
+                                    if empty_turn_retries < MAX_EMPTY_TURN_RETRIES {
+                                        empty_turn_retries += 1;
+                                        retrying_after_empty_turn = true;
+                                        warn!(
+                                            "Provider returned a thinking-only response; prompting it to continue ({}/{})",
+                                            empty_turn_retries, MAX_EMPTY_TURN_RETRIES
+                                        );
+                                        push_message_with_id(
+                                            &mut messages_to_add,
+                                            Message::user()
+                                                .with_text(THINKING_ONLY_CONTINUATION_MESSAGE)
+                                                .with_visibility(false, true),
+                                        );
+                                    } else {
+                                        warn!("Provider returned a thinking-only response after retries; ending turn");
+                                        last_assistant_text = THINKING_ONLY_TURN_MESSAGE.to_string();
+                                        let message = push_message_with_id(
+                                            &mut messages_to_add,
+                                            Message::assistant()
+                                                .with_text(THINKING_ONLY_TURN_MESSAGE)
+                                                .with_visibility(true, false),
                                         );
                                         yield AgentEvent::Message(message);
                                         exit_chat = true;
